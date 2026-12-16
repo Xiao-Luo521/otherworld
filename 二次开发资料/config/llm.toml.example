@@ -1,0 +1,12 @@
+# 系统人格 LLM 后端配置
+# 状态：第一步仅保存，尚未接入游戏客户端（面板显示阶段不发起任何请求）
+# 注意：本文件含密钥，请勿提交到仓库或写入文档/日志。
+
+base_url = "https://eaichat.ctyun.cn/ai/platform/v2/cp"
+model = "deepseek-v4.1-flash"
+api_key  = "在此填入你的API密钥"
+
+# 后续接入时的建议参数（未启用）
+# request_format = "openai-chat-completions"  # 待实测确认兼容路径
+# timeout_ms = 8000
+# max_tokens = 512

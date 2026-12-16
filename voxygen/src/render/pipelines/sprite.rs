@@ -1,0 +1,351 @@
+use super::{
+    super::{
+        ExperimentalShader, GlobalsLayouts, Mesh, PipelineModes, TerrainLayout,
+        Vertex as VertexTrait, buffer::Buffer,
+    },
+    GlobalModel, Texture, lod_terrain,
+};
+use bytemuck::{Pod, Zeroable};
+use std::mem;
+use vek::*;
+
+pub const VERT_PAGE_SIZE: u32 = 24;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Zeroable, Pod)]
+pub struct Vertex {
+    pos_norm: u32,
+}
+
+// TODO: fix?
+/*impl fmt::Display for Vertex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vertex")
+            .field("pos_norm", &Vec3::<f32>::from(self.pos))
+            .field(
+                "atlas_pos",
+                &Vec2::new(self.atlas_pos & 0xFFFF, (self.atlas_pos >> 16) & 0xFFFF),
+            )
+            .finish()
+    }
+}*/
+
+impl Vertex {
+    // NOTE: Limit to 4 (x) × 4 (y) × 4 (z).
+    pub fn new(pos: Vec3<u32>, norm_axis: u32, norm_is_positive: bool) -> Self {
+        Self {
+            pos_norm: (pos.x & 0b1)
+                | ((pos.y & 0b1) << 1)
+                | ((pos.z & 0b1) << 2)
+                | ((norm_axis & 0x3) << 3)
+                | ((norm_is_positive as u32) << 5),
+        }
+    }
+}
+
+impl Default for Vertex {
+    fn default() -> Self { Self::new(Vec3::zero(), 0, false) }
+}
+
+impl VertexTrait for Vertex {
+    const QUADS_INDEX: Option<wgpu::IndexFormat> = Some(wgpu::IndexFormat::Uint16);
+    const STRIDE: wgpu::BufferAddress = mem::size_of::<Self>() as wgpu::BufferAddress;
+}
+
+pub struct SpriteVerts(Buffer<Vertex>);
+
+pub(in super::super) fn create_verts_buffer(
+    device: &wgpu::Device,
+    mesh: Mesh<Vertex>,
+) -> SpriteVerts {
+    // TODO: type Buffer by wgpu::BufferUsage
+    SpriteVerts(Buffer::new(
+        device,
+        wgpu::BufferUsages::STORAGE,
+        mesh.vertices(),
+    ))
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Zeroable, Pod)]
+pub struct Instance {
+    inst_mat0: [f32; 4],
+    inst_mat1: [f32; 4],
+    inst_mat2: [f32; 4],
+    inst_mat3: [f32; 4],
+    inst_glow: [f32; 4],
+    inst_pos: u32,
+    inst_meta: u32,
+    inst_light: f32,
+    model_wind_sway: f32,
+    model_vox: [u32; 4],
+}
+
+impl Instance {
+    pub fn new(
+        mat: Mat4<f32>,
+        wind_sway: f32,
+        (vox_size, vox_index): (Vec3<u32>, u32),
+        pos: Vec3<i32>,
+        light: f32,
+        glow: (Vec3<f32>, f32),
+        is_door: bool,
+        is_mirrored: bool,
+    ) -> Self {
+        const EXTRA_NEG_Z: i32 = 32768;
+
+        let mat_arr = mat.into_col_arrays();
+        Self {
+            inst_mat0: mat_arr[0],
+            inst_mat1: mat_arr[1],
+            inst_mat2: mat_arr[2],
+            inst_mat3: mat_arr[3],
+            inst_glow: [glow.0.x, glow.0.y, glow.0.z, glow.1],
+            inst_pos: ((pos.x as u32) & 0x00FF)
+                | (((pos.y as u32) & 0x00FF) << 8)
+                | ((((pos.z + EXTRA_NEG_Z).clamp(0, 1 << 16) as u32) & 0xFFFF) << 16),
+            inst_meta: ((is_door as u32) << 28) | ((is_mirrored as u32) << 29),
+            inst_light: light,
+            model_wind_sway: wind_sway,
+            model_vox: [vox_size.x, vox_size.y, vox_size.z, vox_index],
+        }
+    }
+
+    fn desc<'a>() -> wgpu::VertexBufferLayout<'a> {
+        const ATTRIBUTES: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
+            0 => Float32x4,
+            1 => Float32x4,
+            2 => Float32x4,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Uint32,
+            6 => Uint32,
+            7 => Float32,
+            8 => Float32,
+            9 => Uint32x4,
+        ];
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &ATTRIBUTES,
+        }
+    }
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self::new(
+            Mat4::identity(),
+            0.0,
+            (Vec3::zero(), 0),
+            Vec3::zero(),
+            1.0,
+            (Vec3::zero(), 0.0),
+            false,
+            false,
+        )
+    }
+}
+
+// TODO: ColLightsWrapper instead?
+pub struct Locals;
+
+pub struct SpriteGlobalsBindGroup {
+    pub(in super::super) bind_group: wgpu::BindGroup,
+}
+
+pub struct SpriteLayout {
+    pub globals: wgpu::BindGroupLayout,
+}
+
+impl SpriteLayout {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let mut entries = GlobalsLayouts::base_globals_layout();
+        debug_assert_eq!(15, entries.len()); // To remember to adjust the bindings below
+        entries.extend_from_slice(&[
+            // sprite_verts
+            wgpu::BindGroupLayoutEntry {
+                binding: 15,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: core::num::NonZeroU64::new(mem::size_of::<Vertex>() as u64),
+                },
+                count: None,
+            },
+        ]);
+
+        Self {
+            globals: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &entries,
+            }),
+        }
+    }
+
+    fn bind_globals_inner(
+        &self,
+        device: &wgpu::Device,
+        global_model: &GlobalModel,
+        lod_data: &lod_terrain::LodData,
+        noise: &Texture,
+        sprite_verts: &SpriteVerts,
+    ) -> wgpu::BindGroup {
+        let mut entries = GlobalsLayouts::bind_base_globals(global_model, lod_data, noise);
+
+        entries.extend_from_slice(&[
+            // sprite_verts
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: sprite_verts.0.buf.as_entire_binding(),
+            },
+        ]);
+
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.globals,
+            entries: &entries,
+        })
+    }
+
+    pub fn bind_globals(
+        &self,
+        device: &wgpu::Device,
+        global_model: &GlobalModel,
+        lod_data: &lod_terrain::LodData,
+        noise: &Texture,
+        sprite_verts: &SpriteVerts,
+    ) -> SpriteGlobalsBindGroup {
+        let bind_group =
+            self.bind_globals_inner(device, global_model, lod_data, noise, sprite_verts);
+
+        SpriteGlobalsBindGroup { bind_group }
+    }
+}
+
+pub struct SpritePipeline {
+    pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_far: wgpu::RenderPipeline,
+}
+
+impl SpritePipeline {
+    pub fn new(
+        device: &wgpu::Device,
+        vs_module: &wgpu::ShaderModule,
+        fs_module: &wgpu::ShaderModule,
+        vs_far_module: &wgpu::ShaderModule,
+        fs_far_module: &wgpu::ShaderModule,
+        global_layout: &GlobalsLayouts,
+        layout: &SpriteLayout,
+        terrain_layout: &TerrainLayout,
+        format: wgpu::TextureFormat,
+        pipeline_modes: &PipelineModes,
+    ) -> Self {
+        common_base::span!(_guard, "SpritePipeline::new");
+        let render_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Sprite pipeline layout"),
+                push_constant_ranges: &[],
+                bind_group_layouts: &[
+                    &layout.globals,
+                    &global_layout.shadow_textures,
+                    // Note: mergable with globals
+                    global_layout.figure_sprite_atlas_layout.layout(),
+                    &terrain_layout.locals,
+                ],
+            });
+
+        let samples = pipeline_modes.aa.samples();
+
+        let mut descriptor = wgpu::RenderPipelineDescriptor {
+            label: Some("Sprite pipeline"),
+            layout: Some(&render_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: vs_module,
+                entry_point: Some("main"),
+                buffers: &[Instance::desc()],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: if pipeline_modes
+                    .experimental_shaders
+                    .contains(&ExperimentalShader::Wireframe)
+                {
+                    wgpu::PolygonMode::Line
+                } else {
+                    wgpu::PolygonMode::Fill
+                },
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: wgpu::StencilState {
+                    front: wgpu::StencilFaceState::IGNORE,
+                    back: wgpu::StencilFaceState::IGNORE,
+                    read_mask: !0,
+                    write_mask: 0,
+                },
+                bias: wgpu::DepthBiasState {
+                    constant: 0,
+                    slope_scale: 0.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: fs_module,
+                entry_point: Some("main"),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        // TODO: can we remove sprite transparency?
+                        blend: None, /*Some(wgpu::BlendState {
+                                         color: wgpu::BlendComponent {
+                                             src_factor: wgpu::BlendFactor::SrcAlpha,
+                                             dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                             operation: wgpu::BlendOperation::Add,
+                                         },
+                                         alpha: wgpu::BlendComponent {
+                                             src_factor: wgpu::BlendFactor::One,
+                                             dst_factor: wgpu::BlendFactor::One,
+                                             operation: wgpu::BlendOperation::Add,
+                                         },
+                                     }),*/
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            multiview: None,
+            cache: None,
+        };
+
+        let pipeline = device.create_render_pipeline(&descriptor);
+        descriptor.primitive.cull_mode = Some(wgpu::Face::Back);
+        descriptor.vertex.module = vs_far_module;
+        descriptor.fragment.as_mut().unwrap().module = fs_far_module;
+        let pipeline_far = device.create_render_pipeline(&descriptor);
+
+        Self {
+            pipeline,
+            pipeline_far,
+        }
+    }
+}
